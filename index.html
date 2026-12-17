@@ -12,6 +12,7 @@
   html, body { margin: 0; padding: 0; height: 100%; overflow: hidden; }
   #map { position: absolute; inset: 0; }
 
+  #edge-ticks { position: absolute; inset: 0; pointer-events: none; z-index: 490; }
   #edge-labels { position: absolute; inset: 0; pointer-events: none; z-index: 500; }
 
   .bl {
@@ -56,6 +57,7 @@
 </head>
 <body>
 <div id="map"></div>
+<svg id="edge-ticks" xmlns="http://www.w3.org/2000/svg"></svg>
 <div id="edge-labels"></div>
 <div id="status">GPS: off</div>
 <div id="controls">
@@ -75,6 +77,7 @@ L.tileLayer('https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png', {
 function toRad(d){ return d * Math.PI / 180; }
 function toDeg(r){ return r * 180 / Math.PI; }
 
+/* True bearing (degrees clockwise from geographic north) */
 function bearingFrom(lat1, lon1, lat2, lon2) {
   const f1 = toRad(lat1), f2 = toRad(lat2), dl = toRad(lon2 - lon1);
   const y = Math.sin(dl) * Math.cos(f2);
@@ -137,8 +140,40 @@ function originPoint() {
   return L.point(size.x / 2, size.y / 2);
 }
 
-/* ---------- Edge bearing labels ---------- */
+/* Where a ray at true bearing `deg` leaves the screen, plus the inset position
+   where ticks/labels are drawn. */
+const INSET_X = 24, INSET_Y = 14;
+
+function edgeHit(deg, o, w, h) {
+  const rad = deg * Math.PI / 180;
+  const dx = Math.sin(rad), dy = -Math.cos(rad);   /* screen y grows downward */
+  let t = Infinity, edge = null;
+
+  if (dx > 1e-9)       { const tx = (w - o.x) / dx; if (tx < t) { t = tx; edge = 'right'; } }
+  else if (dx < -1e-9) { const tx = (0 - o.x) / dx; if (tx < t) { t = tx; edge = 'left';  } }
+  if (dy > 1e-9)       { const ty = (h - o.y) / dy; if (ty < t) { t = ty; edge = 'bottom'; } }
+  else if (dy < -1e-9) { const ty = (0 - o.y) / dy; if (ty < t) { t = ty; edge = 'top';    } }
+
+  if (!edge || t < 0 || !isFinite(t)) return null;
+  const px = o.x + t * dx, py = o.y + t * dy;
+
+  /* nudge the drawing position inward from the border so it's fully on screen */
+  let x, y, nx, ny;
+  if (edge === 'top')         { x = px; y = INSET_Y;       nx = 0;  ny = 1;  }
+  else if (edge === 'bottom') { x = px; y = h - INSET_Y;   nx = 0;  ny = -1; }
+  else if (edge === 'left')   { x = INSET_X; y = py;       nx = 1;  ny = 0;  }
+  else                        { x = w - INSET_X; y = py;   nx = -1; ny = 0;  }
+
+  /* keep side positions clear of the corners */
+  if (edge === 'left' || edge === 'right') y = Math.min(Math.max(y, INSET_Y + 6), h - INSET_Y - 6);
+  if (edge === 'top' || edge === 'bottom') x = Math.min(Math.max(x, INSET_X + 6), w - INSET_X - 6);
+
+  return { x, y, nx, ny, edge };
+}
+
+/* ---------- Edge compass ring ---------- */
 const labelsEl = document.getElementById('edge-labels');
+const ticksSvg = document.getElementById('edge-ticks');
 let showBearings = true;
 let updateQueued = false;
 
@@ -146,17 +181,9 @@ document.getElementById('btn-bearings').addEventListener('click', e => {
   showBearings = !showBearings;
   e.currentTarget.classList.toggle('active', showBearings);
   labelsEl.innerHTML = '';
+  ticksSvg.innerHTML = '';
   if (showBearings) scheduleUpdate();
 });
-
-function fmtLabel(b) {
-  const r = Math.round(b) % 360;
-  if (r === 0) return 'N';
-  if (r === 90) return 'E';
-  if (r === 180) return 'S';
-  if (r === 270) return 'W';
-  return Math.round(b) + '\u00b0';
-}
 
 function scheduleUpdate() {
   if (updateQueued || !showBearings) return;
@@ -167,42 +194,66 @@ function scheduleUpdate() {
 function updateBearings() {
   const size = map.getSize();
   const w = size.x, h = size.y;
-
   const o = originPoint();
-  const oll = map.containerPointToLatLng([o.x, o.y]);
 
-  /* Inset from the edges so each label is fully on screen:
-     ~24px sideways (half a label is ~17px + margin), ~14px vertically. */
-  const insetX = 24, insetY = 14;
-  const spacing = 56;
-  const minX = insetX, maxX = w - insetX;
-  const minY = insetY, maxY = h - insetY;
-  const cornerSkip = 22;   /* keep side labels clear of the corner labels */
+  ticksSvg.setAttribute('viewBox', '0 0 ' + w + ' ' + h);
+  ticksSvg.setAttribute('width', w);
+  ticksSvg.setAttribute('height', h);
 
-  const pts = [];
-  for (let x = minX + spacing / 4; x <= maxX; x += spacing) {
-    pts.push([x, minY]);
-    pts.push([x, maxY]);
-  }
-  for (let y = minY + cornerSkip; y <= maxY - cornerSkip; y += spacing) {
-    pts.push([minX, y]);
-    pts.push([maxX, y]);
+  /* one hit per degree */
+  const hits = [];
+  for (let d = 0; d < 360; d++) hits.push(edgeHit(d, o, w, h));
+
+  let path = '';
+  function tickLine(hi, len) {
+    return 'M' + hi.x + ' ' + hi.y +
+           'L' + (hi.x + hi.nx * len) + ' ' + (hi.y + hi.ny * len) + ' ';
   }
 
   const frag = document.createDocumentFragment();
-  for (const [x, y] of pts) {
-    const dx = x - o.x, dy = y - o.y;
-    if (dx * dx + dy * dy < 400) continue; /* too close to origin */
-    const tll = map.containerPointToLatLng([x, y]);
-    const b = bearingFrom(oll.lat, oll.lng, tll.lat, tll.lng);
-    const lbl = document.createElement('div');
-    lbl.className = 'bl';
-    const r = Math.round(b) % 360;
-    if (r === 0 || r === 90 || r === 180 || r === 270) lbl.classList.add('cardinal');
-    lbl.textContent = fmtLabel(b);
-    lbl.style.left = x + 'px';
-    lbl.style.top = y + 'px';
-    frag.appendChild(lbl);
+  const placed = [];
+
+  for (let d = 0; d < 360; d++) {
+    const hi = hits[d];
+    if (!hi) continue;
+
+    if (d % 15 === 0) {
+      /* label, unless it would collide with one already placed */
+      const clash = placed.some(p => Math.hypot(p.x - hi.x, p.y - hi.y) < 38);
+      if (clash) continue;
+      placed.push(hi);
+
+      const lbl = document.createElement('div');
+      lbl.className = 'bl';
+      let text = d + '\u00b0';
+      if (d % 90 === 0) {
+        lbl.classList.add('cardinal');
+        text = ['N', 'E', 'S', 'W'][d / 90];
+      }
+      lbl.textContent = text;
+      lbl.style.left = hi.x + 'px';
+      lbl.style.top = hi.y + 'px';
+      frag.appendChild(lbl);
+    } else if (d % 5 === 0) {
+      path += tickLine(hi, 9);          /* medium tick */
+    } else {
+      /* 1-degree tick only where there's room: compare with a neighbouring degree */
+      const a = edgeHit(d - 1, o, w, h) || hi;
+      const b = edgeHit(d + 1, o, w, h) || hi;
+      const near = a.edge === hi.edge ? a : b;
+      const room = Math.hypot(near.x - hi.x, near.y - hi.y);
+      if (room >= 3.2) path += tickLine(hi, 4);
+    }
+  }
+
+  if (path) {
+    const p = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    p.setAttribute('d', path);
+    p.setAttribute('stroke', 'rgba(255,255,255,0.95)');
+    p.setAttribute('stroke-width', '1.6');
+    p.setAttribute('stroke-linecap', 'round');
+    p.setAttribute('fill', 'none');
+    ticksSvg.appendChild(p);
   }
   labelsEl.appendChild(frag);
 }
