@@ -1,0 +1,236 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<title>Peak Finder</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<style>
+  html, body { margin: 0; padding: 0; height: 100%; overflow: hidden; }
+  #map { position: absolute; inset: 0; }
+
+  /* Container that holds the edge bearing labels */
+  #edge-labels { position: absolute; inset: 0; pointer-events: none; z-index: 500; }
+
+  .bl {
+    position: absolute;
+    transform: translate(-50%, -50%);
+    font: bold 11px -apple-system, sans-serif;
+    color: #fff;
+    background: rgba(20, 20, 20, 0.55);
+    border: 1px solid rgba(255,255,255,0.35);
+    border-radius: 10px;
+    padding: 1px 5px;
+    white-space: nowrap;
+    backdrop-filter: blur(2px);
+  }
+  .bl.cardinal { background: rgba(109, 74, 255, 0.75); font-size: 13px; padding: 1px 8px; }
+
+  /* Floating buttons */
+  #controls {
+    position: absolute; top: constant(safe-area-inset-top); top: env(safe-area-inset-top);
+    right: 10px; z-index: 600; display: flex; flex-direction: column; gap: 8px;
+  }
+  #controls button {
+    width: 44px; height: 44px; border-radius: 50%;
+    border: none; background: rgba(255,255,255,0.92);
+    box-shadow: 0 1px 4px rgba(0,0,0,0.4);
+    font-size: 20px; color: #333;
+  }
+  #controls button.active { background: #6d4aff; color: #fff; }
+
+  #status {
+    position: absolute; left: 50%; transform: translateX(-50%);
+    top: constant(safe-area-inset-top); top: env(safe-area-inset-top);
+    z-index: 600;
+    font: 11px -apple-system, sans-serif;
+    background: rgba(20,20,20,0.6); color: #fff;
+    padding: 3px 10px; border-radius: 10px;
+    pointer-events: none;
+  }
+
+  .popup-b { font: 14px -apple-system, sans-serif; }
+  .popup-b b { color: #6d4aff; }
+</style>
+</head>
+<body>
+<div id="map"></div>
+<div id="edge-labels"></div>
+<div id="status">GPS: off</div>
+<div id="controls">
+  <button id="btn-gps" title="Locate me">&#9783;</button>
+  <button id="btn-bearings" class="active" title="Toggle edge bearings">&#129517;</button>
+</div>
+
+<script>
+const map = L.map('map', { zoomControl: true, attributionControl: true }).setView([46.5, 8.0], 13);
+
+const topoLayer = L.tileLayer('https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png', {
+  maxZoom: 17,
+  attribution: 'Map data &copy; OpenStreetMap, SRTM | Tiles &copy; OpenTopoMap (CC-BY-SA)'
+}).addTo(map);
+
+const osmLayer = L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+  maxZoom: 19,
+  attribution: '&copy; OpenStreetMap contributors'
+});
+
+let usingTopo = true;
+
+/* ---------- Geometry helpers ---------- */
+function toRad(d){ return d * Math.PI / 180; }
+function toDeg(r){ return r * 180 / Math.PI; }
+
+function bearingFrom(lat1, lon1, lat2, lon2) {
+  const f1 = toRad(lat1), f2 = toRad(lat2), dl = toRad(lon2 - lon1);
+  const y = Math.sin(dl) * Math.cos(f2);
+  const x = Math.cos(f1) * Math.sin(f2) - Math.sin(f1) * Math.cos(f2) * Math.cos(dl);
+  return (toDeg(Math.atan2(y, x)) + 360) % 360;
+}
+
+function haversineKm(lat1, lon1, lat2, lon2) {
+  const R = 6371;
+  const dLat = toRad(lat2 - lat1), dLon = toRad(lon2 - lon1);
+  const a = Math.sin(dLat/2)**2 +
+            Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon/2)**2;
+  return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+/* ---------- GPS ---------- */
+let userPos = null;          // {lat, lng}
+let userMarker = null;
+let watchId = null;
+let followUser = false;
+
+const statusEl = document.getElementById('status');
+
+document.getElementById('btn-gps').addEventListener('click', () => {
+  if (!watchId) {
+    statusEl.textContent = 'GPS: locating...';
+    watchId = navigator.geolocation.watchPosition(pos => {
+      userPos = { lat: pos.coords.latitude, lng: pos.coords.longitude };
+      if (!userMarker) {
+        userMarker = L.circleMarker([userPos.lat, userPos.lng], {
+          radius: 8, color: '#fff', weight: 2, fillColor: '#6d4aff', fillOpacity: 1
+        }).addTo(map);
+        map.setView([userPos.lat, userPos.lng], 15);
+      } else {
+        userMarker.setLatLng([userPos.lat, userPos.lng]);
+        if (followUser) map.panTo([userPos.lat, userPos.lng], { animate: true });
+      }
+      statusEl.textContent = 'GPS: \u00b1' + Math.round(pos.coords.accuracy) + ' m';
+      scheduleUpdate();
+    }, err => {
+      statusEl.textContent = 'GPS error: ' + err.message;
+      watchId = null;
+    }, { enableHighAccuracy: true, maximumAge: 2000 });
+    followUser = true;
+    document.getElementById('btn-gps').classList.add('active');
+  } else {
+    followUser = !followUser;
+    document.getElementById('btn-gps').classList.toggle('active', followUser);
+    if (followUser && userPos) map.setView([userPos.lat, userPos.lng]);
+  }
+});
+
+/* Origin for bearings: your GPS fix if available, else map center */
+function origin() {
+  if (userPos) {
+    const p = map.latLngToContainerPoint([userPos.lat, userPos.lng]);
+    const size = map.getSize();
+    // Only use GPS position as origin when it's on screen
+    if (p.x >= 0 && p.y >= 0 && p.x <= size.x && p.y <= size.y)
+      return { pt: p, ll: L.latLng(userPos.lat, userPos.lng), gps: true };
+  }
+  return { pt: map.getCenter().subtract(map.getPixelOrigin() ? 0 : 0), ll: map.getCenter(), gps: false };
+}
+
+/* ---------- Edge bearing labels ---------- */
+const labelsEl = document.getElementById('edge-labels');
+let showBearings = true;
+let updateQueued = false;
+
+document.getElementById('btn-bearings').addEventListener('click', e => {
+  showBearings = !showBearings;
+  e.currentTarget.classList.toggle('active', showBearings);
+  labelsEl.innerHTML = '';
+  if (showBearings) scheduleUpdate();
+});
+
+function fmtLabel(b) {
+  const r = Math.round(b) % 360;
+  if (r === 0) return 'N';
+  if (r === 90) return 'E';
+  if (r === 180) return 'S';
+  if (r === 270) return 'W';
+  if (r % 15 === 0) return r + '\u00b0';
+  return Math.round(b) + '\u00b0';
+}
+
+function scheduleUpdate() {
+  if (updateQueued || !showBearings) return;
+  updateQueued = true;
+  requestAnimationFrame(() => { updateQueued = false; updateBearings(); });
+}
+
+function updateBearings() {
+  const size = map.getSize();
+  const w = size.x, h = size.y;
+
+  // Origin: GPS point in container coords, else screen center
+  let ox = w / 2, oy = h / 2, oll;
+  if (userPos) {
+    const p = map.latLngToContainerPoint([userPos.lat, userPos.lng]);
+    if (p.x >= 0 && p.y >= 0 && p.x <= w && p.y <= h) { ox = p.x; oy = p.y; }
+  }
+  oll = map.containerPointToLatLng([ox, oy]);
+
+  labelsEl.innerHTML = '';
+  const spacing = 56; // px between labels
+  const pts = [];
+  for (let x = spacing / 2; x < w; x += spacing) { pts.push([x, 1]); pts.push([x, h - 1]); }
+  for (let y = spacing / 2; y < h; y += spacing) { pts.push([1, y]); pts.push([w - 1, y]); }
+
+  const frag = document.createDocumentFragment();
+  for (const [x, y] of pts) {
+    const dx = x - ox, dy = y - oy;
+    if (dx * dx + dy * dy < 400) continue; // too close to origin, bearing meaningless
+    const tll = map.containerPointToLatLng([x, y]);
+    const b = bearingFrom(oll.lat, oll.lng, tll.lat, tll.lng);
+    const lbl = document.createElement('div');
+    lbl.className = 'bl';
+    const r = Math.round(b) % 360;
+    if (r === 0 || r === 90 || r === 180 || r === 270) lbl.classList.add('cardinal');
+    lbl.textContent = fmtLabel(b);
+    lbl.style.left = x + 'px';
+    lbl.style.top = y + 'px';
+    frag.appendChild(lbl);
+  }
+  labelsEl.appendChild(frag);
+}
+
+map.on('move zoom resize viewreset', scheduleUpdate);
+scheduleUpdate();
+
+/* ---------- Tap to identify a feature ---------- */
+map.on('click', e => {
+  const o = map.containerPointToLatLng(
+    userPos ? (() => { const p = map.latLngToContainerPoint([userPos.lat, userPos.lng]);
+                       const s = map.getSize();
+                       return (p.x >= 0 && p.y >= 0 && p.x <= s.x && p.y <= s.y) ? p : map.getCenter(); })()
+            : map.getCenter()
+  );
+  const b = bearingFrom(o.lat, o.lng, e.latlng.lat, e.latlng.lng);
+  const km = haversineKm(o.lat, o.lng, e.latlng.lat, e.latlng.lng);
+  L.popup({ className: 'popup-b', closeButton: false })
+    .setLatLng(e.latlng)
+    .setContent('<b>' + Math.round(b) + '\u00b0 true</b> &middot; ' +
+                (km < 1 ? Math.round(km * 1000) + ' m' : km.toFixed(1) + ' km'))
+    .openOn(map);
+});
+</script>
+</body>
+</html>
