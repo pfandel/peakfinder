@@ -12,7 +12,6 @@
   html, body { margin: 0; padding: 0; height: 100%; overflow: hidden; }
   #map { position: absolute; inset: 0; }
 
-  /* Container that holds the edge bearing labels */
   #edge-labels { position: absolute; inset: 0; pointer-events: none; z-index: 500; }
 
   .bl {
@@ -29,7 +28,6 @@
   }
   .bl.cardinal { background: rgba(109, 74, 255, 0.75); font-size: 13px; padding: 1px 8px; }
 
-  /* Floating buttons */
   #controls {
     position: absolute; top: constant(safe-area-inset-top); top: env(safe-area-inset-top);
     right: 10px; z-index: 600; display: flex; flex-direction: column; gap: 8px;
@@ -68,17 +66,10 @@
 <script>
 const map = L.map('map', { zoomControl: true, attributionControl: true }).setView([46.5, 8.0], 13);
 
-const topoLayer = L.tileLayer('https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png', {
+L.tileLayer('https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png', {
   maxZoom: 17,
   attribution: 'Map data &copy; OpenStreetMap, SRTM | Tiles &copy; OpenTopoMap (CC-BY-SA)'
 }).addTo(map);
-
-const osmLayer = L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
-  maxZoom: 19,
-  attribution: '&copy; OpenStreetMap contributors'
-});
-
-let usingTopo = true;
 
 /* ---------- Geometry helpers ---------- */
 function toRad(d){ return d * Math.PI / 180; }
@@ -100,7 +91,7 @@ function haversineKm(lat1, lon1, lat2, lon2) {
 }
 
 /* ---------- GPS ---------- */
-let userPos = null;          // {lat, lng}
+let userPos = null;
 let userMarker = null;
 let watchId = null;
 let followUser = false;
@@ -136,16 +127,14 @@ document.getElementById('btn-gps').addEventListener('click', () => {
   }
 });
 
-/* Origin for bearings: your GPS fix if available, else map center */
-function origin() {
+/* Origin in container pixels: your GPS fix if on screen, else map centre */
+function originPoint() {
+  const size = map.getSize();
   if (userPos) {
     const p = map.latLngToContainerPoint([userPos.lat, userPos.lng]);
-    const size = map.getSize();
-    // Only use GPS position as origin when it's on screen
-    if (p.x >= 0 && p.y >= 0 && p.x <= size.x && p.y <= size.y)
-      return { pt: p, ll: L.latLng(userPos.lat, userPos.lng), gps: true };
+    if (p.x >= 0 && p.y >= 0 && p.x <= size.x && p.y <= size.y) return p;
   }
-  return { pt: map.getCenter().subtract(map.getPixelOrigin() ? 0 : 0), ll: map.getCenter(), gps: false };
+  return L.point(size.x / 2, size.y / 2);
 }
 
 /* ---------- Edge bearing labels ---------- */
@@ -166,7 +155,6 @@ function fmtLabel(b) {
   if (r === 90) return 'E';
   if (r === 180) return 'S';
   if (r === 270) return 'W';
-  if (r % 15 === 0) return r + '\u00b0';
   return Math.round(b) + '\u00b0';
 }
 
@@ -180,24 +168,31 @@ function updateBearings() {
   const size = map.getSize();
   const w = size.x, h = size.y;
 
-  // Origin: GPS point in container coords, else screen center
-  let ox = w / 2, oy = h / 2, oll;
-  if (userPos) {
-    const p = map.latLngToContainerPoint([userPos.lat, userPos.lng]);
-    if (p.x >= 0 && p.y >= 0 && p.x <= w && p.y <= h) { ox = p.x; oy = p.y; }
-  }
-  oll = map.containerPointToLatLng([ox, oy]);
+  const o = originPoint();
+  const oll = map.containerPointToLatLng([o.x, o.y]);
 
-  labelsEl.innerHTML = '';
-  const spacing = 56; // px between labels
+  /* Inset from the edges so each label is fully on screen:
+     ~24px sideways (half a label is ~17px + margin), ~14px vertically. */
+  const insetX = 24, insetY = 14;
+  const spacing = 56;
+  const minX = insetX, maxX = w - insetX;
+  const minY = insetY, maxY = h - insetY;
+  const cornerSkip = 22;   /* keep side labels clear of the corner labels */
+
   const pts = [];
-  for (let x = spacing / 2; x < w; x += spacing) { pts.push([x, 1]); pts.push([x, h - 1]); }
-  for (let y = spacing / 2; y < h; y += spacing) { pts.push([1, y]); pts.push([w - 1, y]); }
+  for (let x = minX + spacing / 4; x <= maxX; x += spacing) {
+    pts.push([x, minY]);
+    pts.push([x, maxY]);
+  }
+  for (let y = minY + cornerSkip; y <= maxY - cornerSkip; y += spacing) {
+    pts.push([minX, y]);
+    pts.push([maxX, y]);
+  }
 
   const frag = document.createDocumentFragment();
   for (const [x, y] of pts) {
-    const dx = x - ox, dy = y - oy;
-    if (dx * dx + dy * dy < 400) continue; // too close to origin, bearing meaningless
+    const dx = x - o.x, dy = y - o.y;
+    if (dx * dx + dy * dy < 400) continue; /* too close to origin */
     const tll = map.containerPointToLatLng([x, y]);
     const b = bearingFrom(oll.lat, oll.lng, tll.lat, tll.lng);
     const lbl = document.createElement('div');
@@ -217,12 +212,7 @@ scheduleUpdate();
 
 /* ---------- Tap to identify a feature ---------- */
 map.on('click', e => {
-  const o = map.containerPointToLatLng(
-    userPos ? (() => { const p = map.latLngToContainerPoint([userPos.lat, userPos.lng]);
-                       const s = map.getSize();
-                       return (p.x >= 0 && p.y >= 0 && p.x <= s.x && p.y <= s.y) ? p : map.getCenter(); })()
-            : map.getCenter()
-  );
+  const o = map.containerPointToLatLng(originPoint());
   const b = bearingFrom(o.lat, o.lng, e.latlng.lat, e.latlng.lng);
   const km = haversineKm(o.lat, o.lng, e.latlng.lat, e.latlng.lng);
   L.popup({ className: 'popup-b', closeButton: false })
