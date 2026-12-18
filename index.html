@@ -100,8 +100,9 @@ let watchId = null;
 let followUser = false;
 
 const statusEl = document.getElementById('status');
+const btnGps = document.getElementById('btn-gps');
 
-document.getElementById('btn-gps').addEventListener('click', () => {
+btnGps.addEventListener('click', () => {
   if (!watchId) {
     statusEl.textContent = 'GPS: locating...';
     watchId = navigator.geolocation.watchPosition(pos => {
@@ -122,38 +123,48 @@ document.getElementById('btn-gps').addEventListener('click', () => {
       watchId = null;
     }, { enableHighAccuracy: true, maximumAge: 2000 });
     followUser = true;
-    document.getElementById('btn-gps').classList.add('active');
+    btnGps.classList.add('active');
   } else {
+    /* toggle follow on/off */
     followUser = !followUser;
-    document.getElementById('btn-gps').classList.toggle('active', followUser);
-    if (followUser && userPos) map.setView([userPos.lat, userPos.lng]);
+    btnGps.classList.toggle('active', followUser);
+    if (followUser && userPos) map.setView([userPos.lat, userPos.lng], Math.max(map.getZoom(), 15));
   }
 });
 
-/* Origin in container pixels: your GPS fix if on screen, else map centre */
+/* Dragging the map cancels follow mode, so the view stays where you put it */
+map.on('dragstart', () => {
+  if (followUser) {
+    followUser = false;
+    btnGps.classList.remove('active');
+  }
+});
+
+/* Origin in container pixels: always your GPS fix when we have one (even if it
+   has been panned off screen), otherwise the map centre. */
 function originPoint() {
   const size = map.getSize();
-  if (userPos) {
-    const p = map.latLngToContainerPoint([userPos.lat, userPos.lng]);
-    if (p.x >= 0 && p.y >= 0 && p.x <= size.x && p.y <= size.y) return p;
-  }
+  if (userPos) return map.latLngToContainerPoint([userPos.lat, userPos.lng]);
   return L.point(size.x / 2, size.y / 2);
 }
 
 /* Where a ray at true bearing `deg` leaves the screen. Returns the exact
-   border point plus the unit vector pointing back toward the origin. */
+   border point plus the unit vector pointing back toward the origin.
+   Works when the origin is outside the viewport too (only rays that reach
+   the screen produce a hit). */
 function edgeHit(deg, o, w, h) {
   const rad = deg * Math.PI / 180;
   const dx = Math.sin(rad), dy = -Math.cos(rad);   /* screen y grows downward */
   let t = Infinity, edge = null;
 
-  if (dx > 1e-9)       { const tx = (w - o.x) / dx; if (tx < t) { t = tx; edge = 'right'; } }
-  else if (dx < -1e-9) { const tx = (0 - o.x) / dx; if (tx < t) { t = tx; edge = 'left';  } }
-  if (dy > 1e-9)       { const ty = (h - o.y) / dy; if (ty < t) { t = ty; edge = 'bottom'; } }
-  else if (dy < -1e-9) { const ty = (0 - o.y) / dy; if (ty < t) { t = ty; edge = 'top';    } }
+  if (dx > 1e-9)       { const tx = (w - o.x) / dx; if (tx > 0 && tx < t) { t = tx; edge = 'right'; } }
+  else if (dx < -1e-9) { const tx = (0 - o.x) / dx; if (tx > 0 && tx < t) { t = tx; edge = 'left';  } }
+  if (dy > 1e-9)       { const ty = (h - o.y) / dy; if (ty > 0 && ty < t) { t = ty; edge = 'bottom'; } }
+  else if (dy < -1e-9) { const ty = (0 - o.y) / dy; if (ty > 0 && ty < t) { t = ty; edge = 'top';    } }
 
-  if (!edge || t < 0 || !isFinite(t)) return null;
+  if (!edge || !isFinite(t)) return null;
   const px = o.x + t * dx, py = o.y + t * dy;
+  if (px < -1 || py < -1 || px > w + 1 || py > h + 1) return null;
 
   /* unit vector from the border point toward the origin — ticks point along this */
   const vx = o.x - px, vy = o.y - py;
@@ -173,7 +184,7 @@ const SETTLE_MS = 500;
 /* Magenta is virtually absent from topographic terrain shading (browns,
    greens, whites, blues, greys) and reads clearly over all of them. */
 const TICK_COLOR = '#ff2bd6';
-const TICK_UNDERLAY = 'rgba(20, 10, 20, 0.65)';
+const TICK_UNDERLAY = 'rgba(20, 10, 20, 0.55)';
 
 function clearOverlays() {
   labelsEl.textContent = '';
@@ -279,8 +290,8 @@ function updateBearings() {
 
   if (path) {
     /* dark halo underneath, then the magenta line on top — readable on any terrain */
-    addTickPath(path, TICK_UNDERLAY, 3.6);
-    addTickPath(path, TICK_COLOR, 1.9);
+    addTickPath(path, TICK_UNDERLAY, 2.4);
+    addTickPath(path, TICK_COLOR, 1.15);
   }
   labelsEl.appendChild(frag);
 }
