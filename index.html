@@ -170,6 +170,11 @@ let updateTimer = null;
 let isMoving = false;
 const SETTLE_MS = 500;
 
+/* Magenta is virtually absent from topographic terrain shading (browns,
+   greens, whites, blues, greys) and reads clearly over all of them. */
+const TICK_COLOR = '#ff2bd6';
+const TICK_UNDERLAY = 'rgba(20, 10, 20, 0.65)';
+
 function clearOverlays() {
   labelsEl.textContent = '';
   ticksSvg.textContent = '';
@@ -190,6 +195,16 @@ function scheduleUpdate() {
     if (isMoving) return;
     updateBearings();
   }, SETTLE_MS);
+}
+
+function addTickPath(d, stroke, width) {
+  const p = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+  p.setAttribute('d', d);
+  p.setAttribute('stroke', stroke);
+  p.setAttribute('stroke-width', width);
+  p.setAttribute('stroke-linecap', 'round');
+  p.setAttribute('fill', 'none');
+  ticksSvg.appendChild(p);
 }
 
 function updateBearings() {
@@ -214,8 +229,8 @@ function updateBearings() {
   function clampX(x) { return Math.min(Math.max(x, MX), Math.max(MX, w - MX)); }
   function clampY(y) { return Math.min(Math.max(y, MY), Math.max(MY, h - MY)); }
 
-  const TICK_LEN = { medium: 10, small: 5 };
-  const LABEL_DIST = 18;   /* label centre this far from the border along the ray */
+  const TICK_LEN = { medium: 12, small: 6 };
+  const LABEL_DIST = 20;   /* label centre this far from the border along the ray */
 
   let path = '';
   function tickFrom(hi, len) {
@@ -263,13 +278,9 @@ function updateBearings() {
   }
 
   if (path) {
-    const p = document.createElementNS('http://www.w3.org/2000/svg', 'path');
-    p.setAttribute('d', path);
-    p.setAttribute('stroke', 'rgba(255,255,255,0.95)');
-    p.setAttribute('stroke-width', '1.6');
-    p.setAttribute('stroke-linecap', 'round');
-    p.setAttribute('fill', 'none');
-    ticksSvg.appendChild(p);
+    /* dark halo underneath, then the magenta line on top — readable on any terrain */
+    addTickPath(path, TICK_UNDERLAY, 3.6);
+    addTickPath(path, TICK_COLOR, 1.9);
   }
   labelsEl.appendChild(frag);
 }
