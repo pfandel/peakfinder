@@ -140,10 +140,8 @@ function originPoint() {
   return L.point(size.x / 2, size.y / 2);
 }
 
-/* Where a ray at true bearing `deg` leaves the screen, plus the inset position
-   where ticks/labels are drawn. */
-const INSET_X = 24, INSET_Y = 14;
-
+/* Where a ray at true bearing `deg` leaves the screen. Returns the exact
+   border point plus the unit vector pointing back toward the origin. */
 function edgeHit(deg, o, w, h) {
   const rad = deg * Math.PI / 180;
   const dx = Math.sin(rad), dy = -Math.cos(rad);   /* screen y grows downward */
@@ -157,45 +155,52 @@ function edgeHit(deg, o, w, h) {
   if (!edge || t < 0 || !isFinite(t)) return null;
   const px = o.x + t * dx, py = o.y + t * dy;
 
-  /* nudge the drawing position inward from the border so it's fully on screen */
-  let x, y, nx, ny;
-  if (edge === 'top')         { x = px; y = INSET_Y;       nx = 0;  ny = 1;  }
-  else if (edge === 'bottom') { x = px; y = h - INSET_Y;   nx = 0;  ny = -1; }
-  else if (edge === 'left')   { x = INSET_X; y = py;       nx = 1;  ny = 0;  }
-  else                        { x = w - INSET_X; y = py;   nx = -1; ny = 0;  }
+  /* unit vector from the border point toward the origin — ticks point along this */
+  const vx = o.x - px, vy = o.y - py;
+  const len = Math.hypot(vx, vy) || 1;
 
-  /* keep side positions clear of the corners */
-  if (edge === 'left' || edge === 'right') y = Math.min(Math.max(y, INSET_Y + 6), h - INSET_Y - 6);
-  if (edge === 'top' || edge === 'bottom') x = Math.min(Math.max(x, INSET_X + 6), w - INSET_X - 6);
-
-  return { x, y, nx, ny, edge };
+  return { x: px, y: py, ux: vx / len, uy: vy / len, edge };
 }
 
 /* ---------- Edge compass ring ---------- */
 const labelsEl = document.getElementById('edge-labels');
 const ticksSvg = document.getElementById('edge-ticks');
 let showBearings = true;
-let updateQueued = false;
+let updateTimer = null;
+let isMoving = false;
+const SETTLE_MS = 500;
+
+function clearOverlays() {
+  labelsEl.textContent = '';
+  ticksSvg.textContent = '';
+}
 
 document.getElementById('btn-bearings').addEventListener('click', e => {
   showBearings = !showBearings;
   e.currentTarget.classList.toggle('active', showBearings);
-  labelsEl.innerHTML = '';
-  ticksSvg.innerHTML = '';
+  clearOverlays();
   if (showBearings) scheduleUpdate();
 });
 
+/* Debounced update: only redraws once the map has been still for SETTLE_MS */
 function scheduleUpdate() {
-  if (updateQueued || !showBearings) return;
-  updateQueued = true;
-  requestAnimationFrame(() => { updateQueued = false; updateBearings(); });
+  if (!showBearings) return;
+  clearTimeout(updateTimer);
+  updateTimer = setTimeout(() => {
+    if (isMoving) return;
+    updateBearings();
+  }, SETTLE_MS);
 }
 
 function updateBearings() {
+  if (!showBearings || isMoving) return;
+
   const size = map.getSize();
   const w = size.x, h = size.y;
   const o = originPoint();
 
+  /* Always start from a clean slate — this is what stops labels accumulating */
+  clearOverlays();
   ticksSvg.setAttribute('viewBox', '0 0 ' + w + ' ' + h);
   ticksSvg.setAttribute('width', w);
   ticksSvg.setAttribute('height', h);
@@ -204,10 +209,18 @@ function updateBearings() {
   const hits = [];
   for (let d = 0; d < 360; d++) hits.push(edgeHit(d, o, w, h));
 
+  /* keep labels fully on screen: half-width/half-height margins */
+  const MX = 22, MY = 13;
+  function clampX(x) { return Math.min(Math.max(x, MX), Math.max(MX, w - MX)); }
+  function clampY(y) { return Math.min(Math.max(y, MY), Math.max(MY, h - MY)); }
+
+  const TICK_LEN = { medium: 10, small: 5 };
+  const LABEL_DIST = 18;   /* label centre this far from the border along the ray */
+
   let path = '';
-  function tickLine(hi, len) {
+  function tickFrom(hi, len) {
     return 'M' + hi.x + ' ' + hi.y +
-           'L' + (hi.x + hi.nx * len) + ' ' + (hi.y + hi.ny * len) + ' ';
+           'L' + (hi.x + hi.ux * len) + ' ' + (hi.y + hi.uy * len) + ' ';
   }
 
   const frag = document.createDocumentFragment();
@@ -217,11 +230,14 @@ function updateBearings() {
     const hi = hits[d];
     if (!hi) continue;
 
+    /* too close to the origin to be meaningful */
+    if (Math.hypot(hi.x - o.x, hi.y - o.y) < 24) continue;
+
     if (d % 15 === 0) {
-      /* label, unless it would collide with one already placed */
-      const clash = placed.some(p => Math.hypot(p.x - hi.x, p.y - hi.y) < 38);
-      if (clash) continue;
-      placed.push(hi);
+      const lx = clampX(hi.x + hi.ux * LABEL_DIST);
+      const ly = clampY(hi.y + hi.uy * LABEL_DIST);
+      if (placed.some(p => Math.hypot(p.x - lx, p.y - ly) < 36)) continue;
+      placed.push({ x: lx, y: ly });
 
       const lbl = document.createElement('div');
       lbl.className = 'bl';
@@ -231,18 +247,18 @@ function updateBearings() {
         text = ['N', 'E', 'S', 'W'][d / 90];
       }
       lbl.textContent = text;
-      lbl.style.left = hi.x + 'px';
-      lbl.style.top = hi.y + 'px';
+      lbl.style.left = lx + 'px';
+      lbl.style.top = ly + 'px';
       frag.appendChild(lbl);
     } else if (d % 5 === 0) {
-      path += tickLine(hi, 9);          /* medium tick */
+      path += tickFrom(hi, TICK_LEN.medium);
     } else {
-      /* 1-degree tick only where there's room: compare with a neighbouring degree */
-      const a = edgeHit(d - 1, o, w, h) || hi;
-      const b = edgeHit(d + 1, o, w, h) || hi;
+      /* 1-degree tick only where there's room: check spacing to a neighbour */
+      const a = hits[(d + 359) % 360] || hi;
+      const b = hits[(d + 1) % 360] || hi;
       const near = a.edge === hi.edge ? a : b;
-      const room = Math.hypot(near.x - hi.x, near.y - hi.y);
-      if (room >= 3.2) path += tickLine(hi, 4);
+      if (Math.hypot(near.x - hi.x, near.y - hi.y) >= 3.2)
+        path += tickFrom(hi, TICK_LEN.small);
     }
   }
 
@@ -258,7 +274,21 @@ function updateBearings() {
   labelsEl.appendChild(frag);
 }
 
-map.on('move zoom resize viewreset', scheduleUpdate);
+/* While the map is being dragged or zoomed, hide the ring; redraw after it settles */
+map.on('movestart', () => {
+  isMoving = true;
+  clearTimeout(updateTimer);
+  clearOverlays();
+});
+map.on('moveend', () => {
+  isMoving = false;
+  scheduleUpdate();
+});
+map.on('resize', () => {
+  isMoving = false;
+  scheduleUpdate();
+});
+
 scheduleUpdate();
 
 /* ---------- Tap to identify a feature ---------- */
